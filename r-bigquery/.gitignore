@@ -1,0 +1,7 @@
+.env
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+*_cache/
+*_files/

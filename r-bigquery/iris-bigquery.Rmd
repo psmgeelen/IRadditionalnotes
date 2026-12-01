@@ -1,0 +1,150 @@
+---
+title: "Iris in BigQuery"
+author: "IR additional notes"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(bigrquery)
+library(dbplyr)
+library(DBI)
+
+if (!file.exists(".env")) {
+  stop(
+    "Missing .env. Copy .env.template to .env in this directory before knitting.",
+    call. = FALSE
+  )
+}
+
+readRenviron(".env")
+
+project <- Sys.getenv("GCP_PROJECT")
+dataset_id <- Sys.getenv("BQ_DATASET")
+table_id <- Sys.getenv("BQ_TABLE")
+location <- Sys.getenv("BQ_LOCATION")
+
+if (!nzchar(project)) {
+  stop("GCP_PROJECT is empty. Set it in .env.", call. = FALSE)
+}
+if (!nzchar(dataset_id) || !nzchar(table_id)) {
+  stop("BQ_DATASET and BQ_TABLE must be set in .env.", call. = FALSE)
+}
+if (!nzchar(location)) {
+  location <- "US"
+}
+```
+
+This notebook loads the built-in iris data, uploads it to BigQuery in project `r project`, and brings the rows back for two ggplot charts. Queries bill that same project.
+
+## Load iris locally
+
+BigQuery treats a dot as a nested-field separator, so the notebook renames `Sepal.Length` to `sepal_length` before the upload. Species is stored as text.
+
+```{r load-iris}
+iris_local <- iris %>%
+  as_tibble() %>%
+  mutate(across(where(is.factor), as.character)) %>%
+  rename_with(~ str_replace_all(tolower(.x), "\\.", "_"))
+
+iris_local %>%
+  count(species)
+```
+
+## Upload the table
+
+The dataset is created in `r location` when it does not already exist. `WRITE_TRUNCATE` replaces the table on each knit, so a second run starts from the same 150 rows.
+
+```{r upload}
+ds <- bq_dataset(project, dataset_id)
+
+if (!bq_dataset_exists(ds)) {
+  bq_dataset_create(ds, location = location)
+}
+
+dest <- bq_table(project, dataset_id, table_id)
+
+bq_table_upload(
+  dest,
+  iris_local,
+  create_disposition = "CREATE_IF_NEEDED",
+  write_disposition = "WRITE_TRUNCATE"
+)
+```
+
+The fully qualified table name is `r paste(project, dataset_id, table_id, sep = ".")`.
+
+## Download from BigQuery
+
+`dbplyr` keeps the pipeline as SQL until `collect()` downloads the result. The grouped summary runs in BigQuery. The full table is small enough to download as-is.
+
+```{r connect}
+con <- dbConnect(
+  bigquery(),
+  project = project,
+  dataset = dataset_id,
+  billing = project,
+  location = location
+)
+
+iris_remote <- tbl(con, table_id)
+```
+
+```{r query-sql}
+species_query <- iris_remote %>%
+  group_by(species) %>%
+  summarise(
+    mean_petal_length = mean(petal_length),
+    n = n()
+  )
+
+species_query %>%
+  show_query()
+```
+
+```{r download}
+iris_downloaded <- iris_remote %>%
+  collect()
+
+species_summary <- species_query %>%
+  collect()
+
+species_summary
+```
+
+## Plots
+
+```{r scatter, fig.width=7, fig.height=4.5}
+iris_downloaded %>%
+  ggplot(aes(petal_length, petal_width, colour = species)) +
+  geom_point(size = 2, alpha = 0.85) +
+  labs(
+    title = "Iris petals, downloaded from BigQuery",
+    x = "Petal length",
+    y = "Petal width",
+    colour = "Species"
+  ) +
+  theme_minimal()
+```
+
+```{r bars, fig.width=7, fig.height=4.5}
+species_summary %>%
+  ggplot(aes(species, mean_petal_length, fill = species)) +
+  geom_col(width = 0.7) +
+  labs(
+    title = "Mean petal length by species",
+    subtitle = "Aggregated in BigQuery",
+    x = NULL,
+    y = "Mean petal length",
+    fill = "Species"
+  ) +
+  theme_minimal()
+```
+
+```{r disconnect}
+dbDisconnect(con)
+```
